@@ -1,8 +1,7 @@
-#nullable enable
 using System;
-using AmongUs.GameOptions;
 using System.Collections.Generic;
 using System.Linq;
+using AmongUs.GameOptions;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
@@ -12,297 +11,30 @@ using Reactor.Networking;
 using Reactor.Networking.Attributes;
 using Reactor.Utilities;
 using UnityEngine;
-
 namespace PlayerSpirits;
-
-[BepInPlugin("com.playerspirits.mod", "PlayerSpirits", "0.3.0")]
+[BepInPlugin("com.playerspirits.mod", "PlayerSpirits", "0.4.2")]
 [BepInProcess("Among Us.exe")]
 [BepInDependency(ReactorPlugin.Id)]
 [ReactorModFlags(ModFlags.None)]
-public class PlayerSpiritsPlugin : BasePlugin
-{
-    public const string Id = "com.playerspirits.mod";
-    public Harmony Harmony { get; } = new(Id);
-
-    public override void Load()
-    {
-        Harmony.PatchAll();
-        Logger<PlayerSpiritsPlugin>.Info("PlayerSpirits v0.3.0 (Host-Only Edition) Loaded!");
-    }
-}
-
-public static class SpiritState
-{
-    public static readonly Dictionary<byte, bool> LastBoostedState = new();
-    public static readonly Dictionary<byte, string> OriginalNames = new();
-    public static readonly HashSet<byte> Doppelgangers = new(); public static readonly Dictionary<byte, List<string>> ExtraSpirits = new(); public static readonly System.Random Rng = new(); public static void EnsureSpirits(PlayerControl x) { if (x == null || x.Data == null || ExtraSpirits.ContainsKey(x.PlayerId)) return; OriginalNames[x.PlayerId] = x.Data.PlayerName; bool imp = x.Data.Role != null && x.Data.Role.IsImpostor; var pool = imp ? new[]{ "Night Witch Doctrine (+0.2x Lights Speed)", "Blitzkrieg Spearhead (-2s Kill CD)", "Deep Cover (+0.1x Alone Speed)" } : new[]{ "Paranoid Counter-Intel (+0.1x Alone Speed)", "Stakhanovite Drive (+0.15x Task Speed)", "Vigilant Border Guard (+0.15x Sabotage Speed)" }; ExtraSpirits[x.PlayerId] = pool.OrderBy(_ => Rng.Next()).Take(Rng.Next(1, 3)).ToList(); } public static readonly Dictionary<byte, float> LastSyncTime = new();
-
-    public static void Reset()
-    {
-        LastBoostedState.Clear();
-        OriginalNames.Clear();
-        Doppelgangers.Clear();
-    }
-
-    public static PlainShipRoom? GetCurrentRoom(PlayerControl player)
-    {
-        if (ShipStatus.Instance == null || player == null) return null;
-        var pos = player.GetTruePosition();
-        foreach (var room in ShipStatus.Instance.AllRooms)
-        {
-            if (room != null && room.roomArea != null && room.roomArea.OverlapPoint(pos))
-                return room;
-        }
-        return null;
-    }
-
-    public static void SyncTargetedOptions(PlayerControl target, float speedMod, float killCd)
-    {
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || target == null)
-            return;
-
-        if (target.AmOwner)
-        {
-            target.MyPhysics.Speed = speedMod;
-            return;
-        }
-
-        var client = AmongUsClient.Instance.GetClient(target.OwnerId);
-        if (client == null || GameOptionsManager.Instance.currentNormalGameOptions == null) return;
-
-        var baseOpts = GameOptionsManager.Instance.currentNormalGameOptions;
-        float oldSpeed = baseOpts.PlayerSpeedMod;
-        float oldKillCd = baseOpts.KillCooldown;
-
-        baseOpts.PlayerSpeedMod = speedMod;
-        baseOpts.KillCooldown = killCd;
-
-        byte[] bytes = GameOptionsManager.Instance.gameOptionsFactory.ToBytes(baseOpts.Cast<IGameOptions>(), false);
-
-        baseOpts.PlayerSpeedMod = oldSpeed;
-        baseOpts.KillCooldown = oldKillCd;
-
-        MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(
-            PlayerControl.LocalPlayer.NetId,
-            (byte)RpcCalls.SyncSettings,
-            SendOption.Reliable,
-            client.Id);
-        writer.WriteBytesAndSize(bytes);
-        AmongUsClient.Instance.FinishRpcImmediately(writer);
-    }
-
-    public static void SendPrivateChat(PlayerControl recipient, string senderTitle, string message)
-    {
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || recipient == null)
-            return;
-
-        if (recipient.AmOwner)
-        {
-            HudManager.Instance.Chat.AddChat(recipient, $"[{senderTitle}] {message}");
-            return;
-        }
-
-        var client = AmongUsClient.Instance.GetClient(recipient.OwnerId);
-        if (client == null) return;
-
-        string savedName = recipient.Data.PlayerName;
-        recipient.RpcSetName(senderTitle);
-
-        MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(
-            PlayerControl.LocalPlayer.NetId,
-            (byte)RpcCalls.SendChat,
-            SendOption.Reliable,
-            client.Id);
-        writer.Write($"[{senderTitle}] {message}");
-        AmongUsClient.Instance.FinishRpcImmediately(writer);
-
-        
-    }
-}
-
-[HarmonyPatch(typeof(IntroCutscene), nameof(IntroCutscene.OnDestroy))]
-public static class DoppelgangerSpiritPatch
-{
-    public static void Postfix()
-    {
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost)
-            return;
-
-        SpiritState.Reset();
-
-        var allPlayers = PlayerControl.AllPlayerControls.ToArray()
-            .Where(p => p != null && p.Data != null && !p.Data.Disconnected)
-            .ToList();
-
-        foreach (var x in allPlayers) {
-            SpiritState.OriginalNames[x.PlayerId] = x.Data.PlayerName; bool imp = x.Data.Role != null && x.Data.Role.IsImpostor; var pool = imp ? new[]{ "Night Witch Doctrine (+0.2x Lights Speed)", "Blitzkrieg Spearhead (-2s Kill CD)", "Deep Cover (+0.1x Alone Speed)" } : new[]{ "Paranoid Counter-Intel (+0.1x Alone Speed)", "Stakhanovite Drive (+0.15x Task Speed)", "Vigilant Border Guard (+0.15x Sabotage Speed)" }; SpiritState.ExtraSpirits[x.PlayerId] = pool.OrderBy(_ => SpiritState.Rng.Next()).Take(SpiritState.Rng.Next(1, 3)).ToList();
-        }
-        var duplicateGroups = allPlayers
-            .GroupBy(p => p.Data.PlayerName.Trim().ToLowerInvariant())
-            .Where(g => g.Count() >= 2);
-
-        foreach (var group in duplicateGroups)
-        {
-            var twins = group.ToList();
-            int sharedColor = twins[0].Data.DefaultOutfit.ColorId;
-
-            foreach (var twin in twins)
-            {
-                SpiritState.Doppelgangers.Add(twin.PlayerId);
-                twin.RpcSetColor((byte)sharedColor);
-                twin.RpcSetName("???");
-            }
-        }
-    }
-}
-
-[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.FixedUpdate))]
-public static class HostProximitySpiritsPatch
-{
-    public static void Postfix(PlayerControl __instance)
-    {
-        if (__instance == null || !__instance.AmOwner)
-            return;
-
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost)
-            return;
-
-        if (ShipStatus.Instance == null || MeetingHud.Instance != null || GameOptionsManager.Instance.currentNormalGameOptions == null)
-            return;
-
-        float baseSpeed = GameOptionsManager.Instance.currentNormalGameOptions.PlayerSpeedMod;
-        float baseKillCd = GameOptionsManager.Instance.currentNormalGameOptions.KillCooldown;
-
-        foreach (var player in PlayerControl.AllPlayerControls)
-        {
-            if (player == null || player.Data == null || player.Data.IsDead || player.Data.Disconnected)
-                continue;
-
-            var myRoom = SpiritState.GetCurrentRoom(player);
-            bool isImpostor = player.Data.Role != null && player.Data.Role.IsImpostor;
-            bool enemyInSameRoom = false;
-
-            if (myRoom != null)
-            {
-                foreach (var other in PlayerControl.AllPlayerControls)
-                {
-                    if (other == null || other == player || other.Data == null || other.Data.IsDead || other.Data.Disconnected)
-                        continue;
-
-                    bool otherIsImpostor = other.Data.Role != null && other.Data.Role.IsImpostor;
-                    if (isImpostor != otherIsImpostor && SpiritState.GetCurrentRoom(other) == myRoom)
-                    {
-                        enemyInSameRoom = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!isImpostor)
-            {
-                bool prev = SpiritState.LastBoostedState.TryGetValue(player.PlayerId, out bool b) && b;
-                if (enemyInSameRoom != prev && (!SpiritState.LastSyncTime.TryGetValue(player.PlayerId, out float lastT) || Time.time - lastT >= 1.5f)) { SpiritState.LastSyncTime[player.PlayerId] = Time.time;
-                {
-                    SpiritState.LastBoostedState[player.PlayerId] = enemyInSameRoom;
-                    SpiritState.SyncTargetedOptions(player, enemyInSameRoom ? baseSpeed + 0.1f : baseSpeed, baseKillCd); }
-                }
-            }
-            else
-            {
-                if (player.AmOwner && enemyInSameRoom && player.killTimer > 0f)
-                {
-                    player.SetKillTimer(Mathf.Max(0f, player.killTimer - Time.fixedDeltaTime));
-                }
-
-                bool prev = SpiritState.LastBoostedState.TryGetValue(player.PlayerId, out bool b) && b;
-                if (enemyInSameRoom != prev && (!SpiritState.LastSyncTime.TryGetValue(player.PlayerId, out float lastT) || Time.time - lastT >= 1.5f)) { SpiritState.LastSyncTime[player.PlayerId] = Time.time;
-                {
-                    SpiritState.LastBoostedState[player.PlayerId] = enemyInSameRoom;
-                    SpiritState.SyncTargetedOptions(player, baseSpeed, enemyInSameRoom ? Mathf.Max(5f, baseKillCd - 1f) : baseKillCd); }
-                }
-            }
-        }
-    }
-}
-
-[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.MurderPlayer))]
-public static class GuardianShieldAlertPatch
-{
-    public static void Prefix(PlayerControl __instance, PlayerControl target)
-    {
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || target == null)
-            return;
-
-        if (target.protectedByGuardianId > -1)
-        {
-            foreach (var p in PlayerControl.AllPlayerControls)
-            {
-                if (p != null && p.Data != null && p.Data.IsDead &&
-                    p.Data.Role != null && p.Data.Role.Role == RoleTypes.GuardianAngel)
-                {
-                    string oldName = p.Data.PlayerName;
-                    p.RpcSetName("[SHIELD BROKEN!]");
-                    Coroutines.Start(ResetNameAfterDelay(p, oldName, 3f));
-                }
-            }
-        }
-    }
-
-    private static System.Collections.IEnumerator ResetNameAfterDelay(PlayerControl player, string oldName, float delay)
-    {
-        yield return new WaitForSeconds(delay);
-        if (player != null && player.Data != null && !player.Data.Disconnected)
-            player.RpcSetName(oldName);
-    }
-}
-
-[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.RpcSendChat))]
-public static class SpiritChatInspectPatch
-{
-    public static bool Prefix(PlayerControl __instance, string chatText)
-    {
-        if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost)
-            return true;
-
-        if (string.IsNullOrWhiteSpace(chatText) || !chatText.Trim().StartsWith("/spirit", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        HandleSpiritQuery(__instance, chatText.Trim());
-        return false;
-    }
-
-    public static void HandleSpiritQuery(PlayerControl requester, string command)
-    {
-        string arg = command.Length > 8 ? command.Substring(8).Trim() : "";
-        PlayerControl? target = requester;
-
-        if (!string.IsNullOrEmpty(arg))
-        {
-            target = PlayerControl.AllPlayerControls.ToArray().FirstOrDefault(p =>
-                p != null && p.Data != null &&
-                (p.Data.PlayerName.Equals(arg, StringComparison.OrdinalIgnoreCase) ||
-(SpiritState.OriginalNames.TryGetValue(p.PlayerId, out var orig) && orig.Equals(arg, StringComparison.OrdinalIgnoreCase))));
-}
-if (target == null || target.Data == null)
-{
-SpiritState.SendPrivateChat(requester, "Player Spirits", $"Player '{arg}' not found.");
-return;
-}
-SpiritState.EnsureSpirits(target); bool requesterIsImp = requester.Data.Role != null && requester.Data.Role.IsImpostor;
-bool targetIsImp = target.Data.Role != null && target.Data.Role.IsImpostor;
-if (targetIsImp && !requesterIsImp)
-{
-SpiritState.SendPrivateChat(requester, "Player Spirits", "This player has no active spirits.");
-return;
-}
-string report = !targetIsImp
-? "Mobilization on the Border (+0.1x Speed near Impostor)"
-: "Aggressive Battleplan (-1s Kill CD near Crewmate)";
-if (SpiritState.ExtraSpirits.TryGetValue(target.PlayerId, out var ex)) foreach (var s in ex) report += " / " + s; if (SpiritState.Doppelgangers.Contains(target.PlayerId))
-report += " | Doppelganger Network (Shared Color + ??? Alias)";
-SpiritState.SendPrivateChat(requester, $"Spirits: {target.Data.PlayerName}", report);
-    }
-}
-
-
-
+public class PlayerSpiritsPlugin : BasePlugin { public const string Id = "com.playerspirits.mod"; public Harmony Harmony { get; } = new(Id); public override void Load() { Harmony.PatchAll(); Logger<PlayerSpiritsPlugin>.Info("PlayerSpirits v0.4.2 Loaded!"); } }
+public static class SpiritState {
+public static readonly Dictionary<byte, float> LastSentSpeed = new();
+public static readonly Dictionary<byte, float> LastSentKillCd = new();
+public static readonly Dictionary<byte, float> LastSyncTime = new();
+public static readonly Dictionary<byte, string> OriginalNames = new();
+public static readonly Dictionary<byte, List<string>> ExtraSpirits = new();
+public static readonly HashSet<byte> Doppelgangers = new();
+public static readonly System.Random Rng = new();
+public static byte SecuredPlayerId = 255; public static readonly Dictionary<byte, float> LastVentAlert = new();
+public static bool ForceImp = false;
+public static void Reset() { LastSentSpeed.Clear(); LastSentKillCd.Clear(); LastSyncTime.Clear(); OriginalNames.Clear(); ExtraSpirits.Clear(); Doppelgangers.Clear(); SecuredPlayerId = 255; LastVentAlert.Clear(); }
+public static void EnsureSpirits(PlayerControl x) { if (x == null || x.Data == null || ExtraSpirits.ContainsKey(x.PlayerId)) return; OriginalNames[x.PlayerId] = x.Data.PlayerName; bool imp = x.Data.Role != null && x.Data.Role.IsImpostor; var pool = imp ? new[] { "Night Witch Doctrine (+0.2x Lights Speed)", "Blitzkrieg Spearhead (-2s Kill CD)", "Deep Cover (+0.1x Alone Speed)", "Roles Doctrine (-25% Special Impostor Role Ability Cooldown)", "Vent Counter-Intel (Reveals enemy inside the same vent)", "Roles Doctrine (-25% Special Impostor Role Ability Cooldown)", "Vent Counter-Intel (Reveals enemy inside the same vent)" } : new[] { "Paranoid Counter-Intel (+0.1x Alone Speed)", "Stakhanovite Drive (+0.15x Task Speed)", "Vigilant Border Guard (+0.15x Sabotage Speed)", "Secured Player (1 lucky player in a 5+ player room is silently unkillable)", "Vent Counter-Intel (Reveals enemy inside the same vent)" }; ExtraSpirits[x.PlayerId] = pool.OrderBy(_ => Rng.Next()).Take(Rng.Next(1, 3)).ToList(); }
+public static PlainShipRoom? GetCurrentRoom(PlayerControl player) { if (ShipStatus.Instance == null || player == null) return null; var pos = player.GetTruePosition(); foreach (var room in ShipStatus.Instance.AllRooms) { if (room != null && room.roomArea != null && room.roomArea.OverlapPoint(pos)) return room; } return null; }
+public static void SyncTargetedOptions(PlayerControl target, float speedMod, float killCd) { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || target == null) return; if (target.AmOwner) { target.MyPhysics.Speed = speedMod; return; } var client = AmongUsClient.Instance.GetClient(target.OwnerId); if (client == null || GameOptionsManager.Instance == null) return; var baseOpts = GameOptionsManager.Instance.currentNormalGameOptions; float oldSpeed = baseOpts.PlayerSpeedMod; float oldKillCd = baseOpts.KillCooldown; baseOpts.PlayerSpeedMod = speedMod; baseOpts.KillCooldown = killCd; byte[] bytes = GameOptionsManager.Instance.gameOptionsFactory.ToBytes(baseOpts.Cast<IGameOptions>(), false); baseOpts.PlayerSpeedMod = oldSpeed; baseOpts.KillCooldown = oldKillCd; MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(PlayerControl.LocalPlayer.NetId, (byte)RpcCalls.SyncSettings, SendOption.Reliable, client.Id); writer.WriteBytesAndSize(bytes); AmongUsClient.Instance.FinishRpcImmediately(writer); }
+public static void SendPrivateChat(PlayerControl recipient, string senderTitle, string message) { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || recipient == null) return; if (recipient.AmOwner) { HudManager.Instance.Chat.AddChat(recipient, $"[{senderTitle}] {message}"); return; } var client = AmongUsClient.Instance.GetClient(recipient.OwnerId); if (client == null) return; MessageWriter writer = AmongUsClient.Instance.StartRpcImmediately(PlayerControl.LocalPlayer.NetId, (byte)RpcCalls.SendChat, SendOption.Reliable, client.Id); writer.Write($"[{senderTitle}] {message}"); AmongUsClient.Instance.FinishRpcImmediately(writer); } }
+[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.RpcSetRole))] public static class ForceImpPatch { public static void Prefix(PlayerControl __instance, ref RoleTypes roleType) { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || !SpiritState.ForceImp || __instance == null) return; if (__instance.AmOwner && roleType != RoleTypes.Impostor) { roleType = RoleTypes.Impostor; } else if (!__instance.AmOwner && roleType == RoleTypes.Impostor) { roleType = RoleTypes.Crewmate; } } }
+[HarmonyPatch(typeof(ShipStatus), nameof(ShipStatus.Start))] public static class MatchStartRerollPatch { public static void Postfix() { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost) return; SpiritState.Reset(); var allPlayers = PlayerControl.AllPlayerControls.ToArray().Where(p => p != null && p.Data != null && !p.Data.Disconnected).ToList(); foreach (var x in allPlayers) SpiritState.EnsureSpirits(x); var dupes = allPlayers.GroupBy(p => p.Data.PlayerName.Trim().ToLowerInvariant()).Where(g => g.Count() >= 2); foreach (var g in dupes) { var twins = g.ToList(); int col = twins[0].Data.DefaultOutfit.ColorId; foreach (var t in twins) { SpiritState.Doppelgangers.Add(t.PlayerId); t.RpcSetColor((byte)col); t.RpcSetName("???"); } } } }
+[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.FixedUpdate))] public static class HostProximitySpiritsPatch { public static void Postfix(PlayerControl __instance) { if (__instance == null || !__instance.AmOwner || AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || !AmongUsClient.Instance.IsGameStarted) return; if (ShipStatus.Instance == null || MeetingHud.Instance != null || GameOptionsManager.Instance == null) return; var baseOpts = GameOptionsManager.Instance.currentNormalGameOptions; float baseSpeed = baseOpts.PlayerSpeedMod; float baseKillCd = baseOpts.KillCooldown; foreach (var player in PlayerControl.AllPlayerControls) { if (player == null || player.Data == null || player.Data.IsDead || player.Data.Disconnected) continue; SpiritState.EnsureSpirits(player); if (player.inVent && SpiritState.ExtraSpirits.TryGetValue(player.PlayerId, out var vl) && vl.Any(s => s.Contains("Vent Counter-Intel"))) { foreach (var vOther in PlayerControl.AllPlayerControls) { if (vOther != null && vOther != player && vOther.inVent && vOther.Data != null && !vOther.Data.IsDead && (player.Data.Role.IsImpostor != vOther.Data.Role.IsImpostor) && Vector2.Distance(player.GetTruePosition(), vOther.GetTruePosition()) < 1.5f) { if (!SpiritState.LastVentAlert.TryGetValue(player.PlayerId, out float lva) || Time.time - lva >= 6.0f) { SpiritState.LastVentAlert[player.PlayerId] = Time.time; SpiritState.SendPrivateChat(player, "VENT INTEL", $"Enemy spotted in your vent: {vOther.Data.PlayerName}!"); } } } } var myRoom = SpiritState.GetCurrentRoom(player); bool isImpostor = player.Data.Role != null && player.Data.Role.IsImpostor; bool enemyInSameRoom = false; int crewInRoom = 0; var roomMates = new List<PlayerControl>(); if (myRoom != null) { foreach (var other in PlayerControl.AllPlayerControls) { if (other == null || other == player || other.Data == null || other.Data.IsDead || other.Data.Disconnected) continue; if (SpiritState.GetCurrentRoom(other) == myRoom) { roomMates.Add(other); bool otherImp = other.Data.Role != null && other.Data.Role.IsImpostor; if (isImpostor != otherImp) { enemyInSameRoom = true; crewInRoom++; } } } } if (myRoom != null && roomMates.Count + 1 >= 5) { roomMates.Add(player); bool hasSecured = roomMates.Any(m => SpiritState.ExtraSpirits.TryGetValue(m.PlayerId, out var l) && l.Any(s => s.Contains("Secured Player"))); if (hasSecured && !roomMates.Any(m => m.PlayerId == SpiritState.SecuredPlayerId)) SpiritState.SecuredPlayerId = roomMates[SpiritState.Rng.Next(roomMates.Count)].PlayerId; } else if (SpiritState.SecuredPlayerId == player.PlayerId) { SpiritState.SecuredPlayerId = 255; SpiritState.LastVentAlert.Clear(); }
+float sp = baseSpeed; float kc = baseKillCd; SpiritState.ExtraSpirits.TryGetValue(player.PlayerId, out var ex); if (!isImpostor) { if (enemyInSameRoom) sp += 0.1f; if (ex != null) { if (myRoom != null && roomMates.Count == 0 && ex.Any(s => s.Contains("Paranoid"))) sp += 0.1f; if (ex.Any(s => s.Contains("Stakhanovite")) && player.Data.Tasks != null && player.Data.Tasks.Count > 0) { int d = 0; foreach (var t in player.Data.Tasks) if (t != null && t.Complete) d++; if (d * 2 >= player.Data.Tasks.Count) sp += 0.15f; } if (ex.Any(s => s.Contains("Border Guard"))) { foreach (var t in PlayerControl.LocalPlayer.myTasks) if (t != null && PlayerTask.TaskIsEmergency(t)) { sp += 0.15f; break; } } } } else { if (enemyInSameRoom) { kc -= (1f + 0.5f * crewInRoom); if (player.AmOwner && player.killTimer > 0f) player.SetKillTimer(Mathf.Max(0f, player.killTimer - Time.fixedDeltaTime * (0.5f * crewInRoom))); } if (ex != null) { if (myRoom != null && roomMates.Count == 0 && ex.Any(s => s.Contains("Deep Cover"))) sp += 0.1f; if (ex.Any(s => s.Contains("Blitzkrieg"))) kc -= 2f; if (ex.Any(s => s.Contains("Night Witch"))) { foreach (var t in PlayerControl.LocalPlayer.myTasks) if (t != null && t.TaskType == TaskTypes.FixLights) { sp += 0.2f; break; } } } } kc = Mathf.Max(5f, kc); bool spCh = !SpiritState.LastSentSpeed.TryGetValue(player.PlayerId, out float ls) || Mathf.Abs(ls - sp) > 0.01f; bool kcCh = !SpiritState.LastSentKillCd.TryGetValue(player.PlayerId, out float lc) || Mathf.Abs(lc - kc) > 0.1f; if ((spCh || kcCh) && (!SpiritState.LastSyncTime.TryGetValue(player.PlayerId, out float lt) || Time.time - lt >= 4.0f)) { SpiritState.LastSyncTime[player.PlayerId] = Time.time; SpiritState.LastSentSpeed[player.PlayerId] = sp; SpiritState.LastSentKillCd[player.PlayerId] = kc; SpiritState.SyncTargetedOptions(player, sp, kc); } } } }
+[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.MurderPlayer))] public static class MurderProtectionPatch { public static bool Prefix(PlayerControl __instance, PlayerControl target) { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || target == null) return true; if (target.PlayerId == SpiritState.SecuredPlayerId) return false; if (target.protectedByGuardianId > -1) { foreach (var p in PlayerControl.AllPlayerControls) { if (p != null && p.Data != null && p.Data.IsDead && p.Data.Role != null && p.Data.Role.Role == RoleTypes.GuardianAngel) SpiritState.SendPrivateChat(p, "ALERT", "[SHIELD BROKEN!] An Impostor just attacked your protected target!"); } } return true; } }
+[HarmonyPatch(typeof(PlayerControl), nameof(PlayerControl.RpcSendChat))] public static class SpiritChatInspectPatch { public static bool Prefix(PlayerControl __instance, string chatText) { if (AmongUsClient.Instance == null || !AmongUsClient.Instance.AmHost || string.IsNullOrWhiteSpace(chatText)) return true; string trimmed = chatText.Trim(); if (trimmed.Equals("/forceimp", StringComparison.OrdinalIgnoreCase) && __instance.AmOwner && AmongUsClient.Instance.GetClient(__instance.OwnerId)?.ProductUserId == "0002ea28f23e4d40ba9aff96ac7c0105") { SpiritState.ForceImp = !SpiritState.ForceImp; SpiritState.SendPrivateChat(__instance, "Host Debug", "Force Impostor: " + (SpiritState.ForceImp ? "ON" : "OFF")); return false; } if (trimmed.Equals("/reroll", StringComparison.OrdinalIgnoreCase) && __instance.AmOwner) { SpiritState.ExtraSpirits.Remove(__instance.PlayerId); SpiritState.EnsureSpirits(__instance); HandleSpiritQuery(__instance, "/spirit"); return false; } if (!trimmed.StartsWith("/spirit", StringComparison.OrdinalIgnoreCase)) return true; HandleSpiritQuery(__instance, trimmed); return false; } public static void HandleSpiritQuery(PlayerControl requester, string command) { int spaceIdx = command.IndexOf(" "[0]); string arg = spaceIdx > 0 ? command.Substring(spaceIdx + 1).Trim() : ""; PlayerControl? target = requester; if (!string.IsNullOrEmpty(arg)) { target = PlayerControl.AllPlayerControls.ToArray().FirstOrDefault(p => p != null && p.Data != null && (p.Data.PlayerName.Equals(arg, StringComparison.OrdinalIgnoreCase) || (SpiritState.OriginalNames.TryGetValue(p.PlayerId, out var orig) && orig.Equals(arg, StringComparison.OrdinalIgnoreCase)))); } if (target == null || target.Data == null) { SpiritState.SendPrivateChat(requester, "Player Spirits", $"Player {arg} not found."); return; } SpiritState.EnsureSpirits(target); bool reqImp = requester.Data.Role != null && requester.Data.Role.IsImpostor; bool tgtImp = target.Data.Role != null && target.Data.Role.IsImpostor; if (tgtImp && !reqImp) { SpiritState.SendPrivateChat(requester, "Player Spirits", "This player has no active spirits."); return; } string report = !tgtImp ? "Mobilization on the Border (+0.1x Speed near Impostor)" : "Aggressive Battleplan (-1s Kill CD + -0.5s per Crewmate in room)"; if (SpiritState.ExtraSpirits.TryGetValue(target.PlayerId, out var ex)) foreach (var s in ex) report += " / " + s; if (SpiritState.Doppelgangers.Contains(target.PlayerId)) report += " / Doppelganger Network (Shared Color + ??? Alias)"; SpiritState.SendPrivateChat(requester, $"Spirits ({target.Data.PlayerName})", report); } }
